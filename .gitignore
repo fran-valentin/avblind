@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+suite/
+responses/
+*.mp4
+*.wav
+answers.json
