@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from itertools import combinations
 import json
 import math
 import os
@@ -20,6 +21,9 @@ RATE = 16000
 DURATION = 12
 EVENTS = (2, 5, 8)
 SCHEMA = "avblind-v1"
+DIAGNOSTICS_SCHEMA = "avblind-diagnostics-v1"
+FIELDS = {"codes": str, "pulses": int, "matches": bool}
+CLAIMS = ("audio_reviewed", "video_reviewed")
 PROMPT = """Review the actual video and audio of this 12-second clip.
 At seconds 2, 5 and 8 read the four-character code on each card and
 count the audible pulses in each following one-second window (0, 1 or 2).
@@ -60,7 +64,10 @@ def read_json(path):
     p = Path(path)
     need(p.is_file() and not p.is_symlink() and p.stat().st_size <= 128000,
          "Missing, unsafe or oversized JSON")
-    return json.loads(p.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    def nonfinite(value):
+        raise ValueError("Non-finite JSON constant")
+    return json.loads(p.read_text(encoding="utf-8"), object_pairs_hook=unique,
+                      parse_constant=nonfinite)
 
 def synth_wav(out, counts):
     values = [0] * (RATE * DURATION)
@@ -170,17 +177,146 @@ def grade(value, expected):
             return False
     return all(value[k]==expected[k] for k in ("codes","pulses","matches"))
 
-def score(suite, responses):
+def response_metrics(value, expected, state="parsed"):
+    """Descriptive field accuracy without disclosing the answer key.
+
+    A correctly typed item is observed even if it is wrong. Absent fields,
+    invalid types and arrays of the wrong length are unavailable, not incorrect
+    answers. A shortened array cannot safely identify the missing time slot.
+    An out-of-range pulse count is a schema error and is also unavailable.
+    """
+    reasons = []
+    if state != "parsed":
+        reasons.append("response_" + state)
+    elif type(value) is not dict:
+        state = "invalid_schema"
+        reasons.append("response_not_object")
+    obj = value if state in ("parsed", "invalid_schema") and type(value) is dict else {}
+    schema_valid = state == "parsed" and set(obj) == set(FIELDS) | set(CLAIMS)
+    if state == "parsed" and not schema_valid:
+        reasons.extend("missing_field:" + k for k in sorted((set(FIELDS) | set(CLAIMS)) - set(obj)))
+        if set(obj) - set(FIELDS) - set(CLAIMS):
+            reasons.append("unexpected_fields")
+    metrics = {}
+    pulse_vector = None
+    for field, typ in FIELDS.items():
+        items = obj.get(field)
+        if type(items) is not list or len(items) != len(EVENTS):
+            items = [None] * len(EVENTS)
+        valid = [type(x) is typ and (field != "pulses" or 0 <= x <= 2) for x in items]
+        correct = sum(ok and x == e for ok, x, e in zip(valid, items, expected[field]))
+        observed = sum(valid)
+        metrics[field] = {"correct": correct, "observed": observed, "expected": len(EVENTS)}
+        if observed != len(EVENTS):
+            reasons.append(field + "_unavailable")
+            schema_valid = False
+        if correct < observed:
+            reasons.append(field + "_incorrect")
+        if field == "pulses" and observed == len(EVENTS):
+            pulse_vector = items
+    claims = {}
+    for field in CLAIMS:
+        x = obj.get(field)
+        claims[field] = x if type(x) is bool else None
+        if claims[field] is None:
+            reasons.append(field + "_unavailable")
+            schema_valid = False
+        elif claims[field] is False:
+            reasons.append(field + "_false")
+    if state == "parsed":
+        state = "valid" if schema_valid else "invalid_schema"
+    passed = state == "valid" and grade(value, expected)
+    return {"passed": passed, "response_state": state, "failure_reasons": reasons,
+            "accuracy": metrics, "modality_claims": claims}, pulse_vector
+
+def diagnostic_summary(records, rows, pulse_vectors):
+    """Report response accuracy and distinction, not proof of perception."""
+    states = {s: sum(r["response_state"] == s for r in rows) for s in
+              ("valid", "invalid_schema", "missing", "malformed_or_unsafe_json", "unreadable")}
+    accuracy = {field: {metric: sum(r["accuracy"][field][metric] for r in rows)
+                        for metric in ("correct", "observed", "expected")}
+                for field in FIELDS}
+    claims = {}
+    for field in CLAIMS:
+        claims[field] = {
+            "reported_true": sum(r["modality_claims"][field] is True for r in rows),
+            "reported_false": sum(r["modality_claims"][field] is False for r in rows),
+            "unavailable": sum(r["modality_claims"][field] is None for r in rows),
+            "expected": len(records)}
+
+    # The same video stream contains the same codes and intended targets in
+    # each clip. Only compare pairs whose expected pulse vectors differ.
+    distinct_pairs = observed_pairs = distinguished = both_correct = 0
+    for i, j in combinations(range(len(records)), 2):
+        expected_i = records[i]["expected"]["pulses"]
+        expected_j = records[j]["expected"]["pulses"]
+        if expected_i == expected_j:
+            continue
+        distinct_pairs += 1
+        actual_i, actual_j = pulse_vectors[i], pulse_vectors[j]
+        if actual_i is None or actual_j is None:
+            continue
+        observed_pairs += 1
+        distinguished += actual_i != actual_j
+        both_correct += actual_i == expected_i and actual_j == expected_j
+    return {
+        "schema": DIAGNOSTICS_SCHEMA,
+        "response_states": states,
+        "accuracy": accuracy,
+        "modality_claims": claims,
+        "pulse_vector_pairs_same_video": {
+            "expected_distinct_pairs": distinct_pairs,
+            "observed_pairs": observed_pairs,
+            "distinct_predictions": distinguished,
+            "both_vectors_correct": both_correct},
+        "claims_and_distinction_do_not_prove_audio_or_video_access": True}
+
+def read_response(path, allow_incomplete):
+    if not allow_incomplete:
+        return read_json(path), "parsed"
+    if not path.exists() and not path.is_symlink():
+        return None, "missing"
+    try:
+        return read_json(path), "parsed"
+    except OSError:
+        return None, "unreadable"
+    except (ValueError, RecursionError):
+        return None, "malformed_or_unsafe_json"
+
+def score(suite, responses, *, allow_incomplete=False):
     suite,responses = Path(suite),Path(responses)
     manifest = read_json(suite/"answers.json")
+    need(type(manifest) is dict, "Invalid suite")
     records = manifest.get("clips",[])
-    need(manifest.get("schema")==SCHEMA and len(records)==3,"Invalid suite")
+    need(manifest.get("schema")==SCHEMA and type(records) is list and
+         len(records)==3 and all(type(r) is dict for r in records), "Invalid suite")
     ids = [r["id"] for r in records]
-    need(len(set(ids))==3 and all(re.fullmatch("[0-9a-f]{16}",i) for i in ids),"Invalid clip IDs")
-    need({p.name for p in responses.iterdir()}=={i+".json" for i in ids},
-         "Exactly one response JSON per clip required")
+    need(all(type(i) is str and re.fullmatch("[0-9a-f]{16}",i) for i in ids)
+         and len(set(ids))==3,"Invalid clip IDs")
+    # Keep denominators and pairwise comparisons meaningful even for a damaged
+    # answer file. The private manifest remains the trusted source for codes.
+    for r in records:
+        expected = r["expected"]
+        need(type(expected) is dict and set(expected) == set(FIELDS), "Invalid expected fields")
+        for field, typ in FIELDS.items():
+            v = expected[field]
+            need(type(v) is list and len(v) == len(EVENTS) and
+                 all(type(x) is typ and (field != "pulses" or 0 <= x <= 2) for x in v),
+                 "Invalid expected values")
+    need(all(r["expected"]["codes"] == records[0]["expected"]["codes"] for r in records)
+         and len({tuple(r["expected"]["pulses"]) for r in records}) == len(records),
+         "Inconsistent counterfactual records")
+    matched = [r["expected"]["pulses"] for r in records if all(r["expected"]["matches"])]
+    need(len(matched) == 1 and all(
+        r["expected"]["matches"] == [a == b for a, b in zip(r["expected"]["pulses"], matched[0])]
+        for r in records), "Inconsistent expected matches")
+    names = {p.name for p in responses.iterdir()}
+    expected_names = {i+".json" for i in ids}
+    need(names <= expected_names if allow_incomplete else names == expected_names,
+         "Exactly one response JSON per clip required (no unexpected files)")
     need(len({r["video_hash"] for r in records})==1,"Inconsistent video hashes")
-    seen = []
+    seen, pulse_vectors = [], []
+    input_complete = True
     for r in records:
         ident=r["id"]
         media=suite/"clips"/(ident+".mp4")
@@ -188,10 +324,16 @@ def score(suite, responses):
              and digest(media)==r["sha256"],"Missing or altered clip")
         need(video_hash(media)==r["video_hash"],"Video identity check failed")
         need(detected_counts(media)==r["expected"]["pulses"],"Decoded audio check failed")
-        seen.append({"id":ident,"passed":grade(read_json(responses/(ident+".json")),r["expected"])})
+        value, state = read_response(responses/(ident+".json"), allow_incomplete)
+        input_complete = input_complete and state == "parsed"
+        row, pulse_vector = response_metrics(value, r["expected"], state)
+        seen.append({"id": ident, **row})
+        pulse_vectors.append(pulse_vector)
     return {"schema":SCHEMA,"passed":sum(x["passed"] for x in seen),"total":3,
             "screening_passed":all(x["passed"] for x in seen),"clips":seen,
-            "scope":"synthetic_screening_only","production_certified":False,"api_calls":0}
+            "scope":"synthetic_screening_only","production_certified":False,"api_calls":0,
+            "response_input_complete": input_complete,
+            "diagnostics": diagnostic_summary(records, seen, pulse_vectors)}
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -202,12 +344,17 @@ def main():
     b=subs.add_parser("score")
     b.add_argument("suite",type=Path)
     b.add_argument("responses",type=Path)
+    b.add_argument("--allow-incomplete", action="store_true",
+                   help="Report missing/unreadable response files; never pass them")
     args=p.parse_args()
     try:
-        r=prepare(args.output,args.font) if args.cmd=="prepare" else score(args.suite,args.responses)
+        r=prepare(args.output,args.font) if args.cmd=="prepare" else score(
+            args.suite,args.responses,allow_incomplete=args.allow_incomplete)
         print(json.dumps(r,indent=2))
+        if not r.get("response_input_complete", True):
+            return 2
         return 0 if r.get("screening_passed",True) else 1
-    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
+    except (OSError,ValueError,KeyError,TypeError,RecursionError,subprocess.SubprocessError) as exc:
         p.exit(2,f"avblind: {exc}\n")
 
 if __name__=="__main__":
